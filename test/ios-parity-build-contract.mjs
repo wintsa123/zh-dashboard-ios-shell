@@ -68,6 +68,12 @@ if (existsSync(settingModelPath)) {
 const appDelegate = readFileSync(path.join(shell, 'Dashboard.swift'), 'utf8');
 assert.match(appDelegate, /AppAutoStartCoordinator\.shared\.bootstrapOnLaunch\(\)/);
 assert.match(appDelegate, /url\.scheme\?\.lowercased\(\) == "zynpgjh"/);
+const appShortcutProviderCount = input.swiftSources.reduce((count, name) => {
+  const source = readFileSync(path.join(repo, name), 'utf8');
+  return count + (source.match(/:\s*AppShortcutsProvider\b/g)?.length ?? 0);
+}, 0);
+assert.equal(appShortcutProviderCount, 1, 'the AppIntents metadata processor allows a single AppShortcutsProvider');
+assert.ok(readFileSync(path.join(shell, 'CarPlay/App/CarPlayShortcuts.swift'), 'utf8').includes('struct StopCarPlayIntent'));
 const build = readFileSync(path.join(shell, 'build.sh'), 'utf8');
 assert.ok(build.includes('-import-objc-header "$script_dir/CarPlay/Bridging-Header.h"'));
 assert.ok(build.includes('TDSCarKitCrypto.o') && build.includes('DirectAccessoryTransport.o'));

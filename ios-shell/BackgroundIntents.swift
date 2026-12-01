@@ -86,20 +86,31 @@ private enum ZeehoVehicleShortcut {
     }
 }
 
-@available(iOS 17.0, *)
+@available(iOS 16.0, *)
 struct ZeehoAppShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
-        AppShortcut(intent: ZeehoRunBackgroundTaskIntent(),
-                    phrases: ["用 \(.applicationName) 跑后台任务", "用 \(.applicationName) 完成每日任务"],
-                    shortTitle: "后台任务", systemImageName: "checklist")
-        AppShortcut(intent: ZeehoUnlockVehicleIntent(),
-                    phrases: ["用 \(.applicationName) 开锁"],
-                    shortTitle: "开锁", systemImageName: "lock.open")
-        AppShortcut(intent: ZeehoLockVehicleIntent(),
-                    phrases: ["用 \(.applicationName) 关锁"],
-                    shortTitle: "关锁", systemImageName: "lock")
-        AppShortcut(intent: ZeehoOpenSeatIntent(),
-                    phrases: ["用 \(.applicationName) 打开坐垫"],
-                    shortTitle: "打开坐垫", systemImageName: "car.rear")
+        var shortcuts = [
+            AppShortcut(intent: StartCarPlayIntent(),
+                        phrases: ["用 \(.applicationName) 启动 CarPlay", "打开 \(.applicationName) 投屏"]),
+            AppShortcut(intent: StopCarPlayIntent(),
+                        phrases: ["用 \(.applicationName) 停止 CarPlay", "关闭 \(.applicationName) 投屏"])
+        ]
+        if #available(iOS 17.0, *) {
+            shortcuts.append(contentsOf: [
+                AppShortcut(intent: ZeehoRunBackgroundTaskIntent(),
+                            phrases: ["用 \(.applicationName) 跑后台任务", "用 \(.applicationName) 完成每日任务"],
+                            shortTitle: "后台任务", systemImageName: "checklist"),
+                AppShortcut(intent: ZeehoUnlockVehicleIntent(),
+                            phrases: ["用 \(.applicationName) 开锁"],
+                            shortTitle: "开锁", systemImageName: "lock.open"),
+                AppShortcut(intent: ZeehoLockVehicleIntent(),
+                            phrases: ["用 \(.applicationName) 关锁"],
+                            shortTitle: "关锁", systemImageName: "lock"),
+                AppShortcut(intent: ZeehoOpenSeatIntent(),
+                            phrases: ["用 \(.applicationName) 打开坐垫"],
+                            shortTitle: "打开坐垫", systemImageName: "car.rear")
+            ])
+        }
+        return shortcuts
     }
 }

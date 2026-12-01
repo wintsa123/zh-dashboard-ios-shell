@@ -523,12 +523,13 @@ def main():
     assert 'gaugeInterval: TimeInterval = 5' in surfaces_src, \
         '车速 Live Activity 节流应为 5 秒（对齐 iOS 18 的本地更新限制）'
 
-    # 目录和类型必须同时收敛：四个独立 Intent 避免预设参数在元数据中丢失。
+    # 壳和 CarPlay 共用唯一 provider；iOS 16 提供 CarPlay，iOS 17 再加四个车控快捷指令。
     intents = strip_comments((root / 'BackgroundIntents.swift').read_text(encoding='utf-8'))
     names = ('ZeehoRunBackgroundTaskIntent', 'ZeehoUnlockVehicleIntent',
              'ZeehoLockVehicleIntent', 'ZeehoOpenSeatIntent')
     assert set(re.findall(r'struct (\w+): AppIntent', intents)) == set(names)
-    assert intents.count('AppShortcut(') == 4
+    assert intents.count('AppShortcut(') == 6
+    assert 'intent: StartCarPlayIntent()' in intents and 'intent: StopCarPlayIntent()' in intents
     assert 'AppShortcutsProvider' in intents and 'IntentModes' not in intents
     assert 'openAppWhenRun: Bool = false' in intents and 'openAppWhenRun: Bool = true' in intents
     assert 'async let signIn' in intents and 'async let daily' in intents

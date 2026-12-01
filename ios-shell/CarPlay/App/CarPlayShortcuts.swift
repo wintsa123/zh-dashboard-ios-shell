@@ -26,23 +26,3 @@ struct StopCarPlayIntent: AppIntent {
         return .result()
     }
 }
-
-@available(iOS 16.0, *)
-struct ZYNPGShortcutsProvider: AppShortcutsProvider {
-    static var appShortcuts: [AppShortcut] {
-        AppShortcut(
-            intent: StartCarPlayIntent(),
-            phrases: [
-                "用 \(.applicationName) 启动 CarPlay",
-                "打开 \(.applicationName) 投屏"
-            ]
-        )
-        AppShortcut(
-            intent: StopCarPlayIntent(),
-            phrases: [
-                "用 \(.applicationName) 停止 CarPlay",
-                "关闭 \(.applicationName) 投屏"
-            ]
-        )
-    }
-}
