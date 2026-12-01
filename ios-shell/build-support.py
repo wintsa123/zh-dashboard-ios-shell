@@ -586,7 +586,7 @@ def unpack_version(value):
     return f'{value >> 16}.{(value >> 8) & 255}.{value & 255}'
 
 
-def macho(data, expected_type, signed=True, expected_minimum=0x000F0400):
+def macho(data, expected_type, signed=True, expected_minimum=0x00100000):
     require(len(data) >= 32, 'Truncated Mach-O')
     magic, cpu, subtype, filetype, ncmds, command_size, flags, reserved = struct.unpack_from('<8I', data)
     require(magic == 0xFEEDFACF and cpu == 0x0100000C and subtype & 0xFFFFFF in (0, 1), 'Expected a thin arm64 device Mach-O (not simulator/fat/placeholder)')

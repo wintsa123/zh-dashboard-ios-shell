@@ -163,6 +163,7 @@ def main():
     helper_spec = importlib.util.spec_from_file_location('zeeho_build_support', root / 'build-support.py')
     helper = importlib.util.module_from_spec(helper_spec)
     helper_spec.loader.exec_module(helper)
+    assert helper.macho.__defaults__[1] == 16 << 16, 'Mach-O compatibility floor must match the host iOS deployment'
     inputs = helper.inventory(repo)
     assert all(path.count('/') == 1 or path.startswith('ios-shell/CarPlay/') for path in inputs['swiftSources'])
     assert inputs['sharedSwiftSources'] and inputs['widgetSwiftSources'] and inputs['broadcastSwiftSources']
