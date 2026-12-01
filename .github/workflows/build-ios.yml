@@ -27,7 +27,7 @@ concurrency:
 jobs:
   build:
     # 公开仓库的标准 macOS runner 免费，无需自托管。
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 60
 
     steps:
