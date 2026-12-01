@@ -712,14 +712,6 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 page.refreshDetails()
             }
         }
-        AppAutoStartCoordinator.shared.attach(
-            onStart: { [weak self] reason in
-                self?.handleAutoStartTrigger(reason: reason)
-            },
-            onStop: { [weak self] reason in
-                self?.handleExternalStop(reason: reason)
-            }
-        )
         receiver.onControlConnected = { [weak self] in
             guard let self, !LANSimulator.isActive else { return }
             self.sameDevice.didConnectControl()
@@ -1152,6 +1144,14 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     func stopDashboardSession() {
         stop()
+    }
+
+    func startDashboardSession(reason: String) {
+        handleAutoStartTrigger(reason: reason)
+    }
+
+    func stopDashboardSession(reason: String?) {
+        if let reason { handleExternalStop(reason: reason) } else { stop() }
     }
 
     private func handlebarKeyConfigPage() -> HandlebarKeyConfigViewController {

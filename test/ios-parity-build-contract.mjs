@@ -78,7 +78,17 @@ const build = readFileSync(path.join(shell, 'build.sh'), 'utf8');
 assert.ok(build.includes('-import-objc-header "$script_dir/CarPlay/Bridging-Header.h"'));
 assert.ok(build.includes('TDSCarKitCrypto.o') && build.includes('DirectAccessoryTransport.o'));
 assert.match(readFileSync(path.join(shell, 'CarPlay/Integration.swift'), 'utf8'),
-  /stopDashboardSession\(\)[\s\S]*navigationController\.dismiss/);
+  /stopDashboardSession\(reason: reason\)[\s\S]*navigationController\.dismiss/);
+const carPlayIntegration = readFileSync(path.join(shell, 'CarPlay/Integration.swift'), 'utf8');
+const receiverController = readFileSync(path.join(shell, 'CarPlay/App/ReceiverViewController.swift'), 'utf8');
+assert.match(carPlayIntegration, /AppAutoStartCoordinator\.shared\.attach\([\s\S]*onStart:[\s\S]*present\(startReason: reason\)[\s\S]*onStop:[\s\S]*close\(reason: reason\)/,
+  'the retained bridge service must own automatic CarPlay trigger callbacks');
+assert.match(carPlayIntegration, /if let startReason \{ receiver\.startDashboardSession\(reason: startReason\) \}/,
+  'URL, Siri, and Bluetooth start triggers must launch the receiver session');
+assert.doesNotMatch(receiverController, /AppAutoStartCoordinator\.shared\.attach\(/,
+  'automatic trigger callbacks must not be retained by a dismissible receiver controller');
+assert.match(receiverController, /func startDashboardSession\(reason: String\)[\s\S]*handleAutoStartTrigger\(reason: reason\)/);
+assert.match(receiverController, /func stopDashboardSession\(reason: String\?\)[\s\S]*handleExternalStop\(reason: reason\)/);
 for (const name of ['Broadcast/Info.plist', 'Entitlements/Broadcast.entitlements', 'CastProtocol.swift', 'CastEncoder.swift']) {
   assert.ok(records.has('ios-shell/' + name), name);
 }
