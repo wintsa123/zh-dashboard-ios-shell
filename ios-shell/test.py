@@ -146,7 +146,7 @@ def main():
     with (root / 'Info.plist').open('rb') as f:
         info = plistlib.load(f)
     assert info['CFBundlePackageType'] == 'APPL'
-    assert info['MinimumOSVersion'] == '15.4'
+    assert info['MinimumOSVersion'] == '16.0'
     expected_ats = {'NSAllowsArbitraryLoads': True,
                     'NSExceptionDomains': {'tapi.zeehoev.com': {}, 'h5.zeehoev.com': {}}}
     assert info.get('NSAppTransportSecurity') == expected_ats
@@ -164,7 +164,7 @@ def main():
     helper = importlib.util.module_from_spec(helper_spec)
     helper_spec.loader.exec_module(helper)
     inputs = helper.inventory(repo)
-    assert all(path.count('/') == 1 for path in inputs['swiftSources'])
+    assert all(path.count('/') == 1 or path.startswith('ios-shell/CarPlay/') for path in inputs['swiftSources'])
     assert inputs['sharedSwiftSources'] and inputs['widgetSwiftSources'] and inputs['broadcastSwiftSources']
     assert 'ZeehoShared' not in inputs['sharedSwiftImports'] + inputs['widgetSwiftImports'] + inputs['broadcastSwiftImports']
     assert set(inputs['swiftSources']) & set(inputs['broadcastSwiftSources']) == {'ios-shell/CastProtocol.swift'}
@@ -337,7 +337,7 @@ def main():
     assert '--swift-const-vals-list' in build_sh, 'processor 必须显式收到 const-values 清单'
     assert '-emit-const-values-path' in build_sh, 'swiftc 必须导出 const-values 供 processor 使用'
     assert '-weak_framework -Xlinker AppIntents' in build_sh, \
-        'AppIntents 必须链接但用 weak（deployment target 15.4，强链接会让老系统 dyld 崩）'
+        'AppIntents 保持 weak linking，避免可选系统框架变为启动时硬依赖'
     # 索引必须在签名之前生成，否则不会进签名封条。
     assert build_sh.index('appintentsmetadataprocessor') < build_sh.index(
         '--entitlements "$script_dir/Entitlements/Widgets.entitlements"'), 'metadata 必须在签名之前生成'
@@ -572,7 +572,7 @@ def main():
     assert 'RootRouter' in controller and 'RecoveryViewController' in controller
     assert 'BootHealth.needsWelcome()' in controller
     # 新文档先异步准备可信快照，只有成功才 load；失败显示错误，不绕过桥门禁启动网页。
-    prepare = controller.split('private func preparePanel(_ url: URL)', 1)[1].split('\n    }', 1)[0]
+    prepare = controller.split('private func preparePanel(_ url: URL,', 1)[1].split('\n    }', 1)[0]
     assert prepare.index('bridge.prepareNavigation(to: target)') < prepare.index('case let .success(target):') < prepare.index('self.web.load(')
     assert 'URLRequest(url: target' in prepare
     # 有本地快照时改写到自定义 scheme；没快照保持线上 https。
@@ -587,6 +587,32 @@ def main():
     assert 'webViewWebContentProcessDidTerminate(_ webView: WKWebView) {' in controller, \
         'WKWebView 渲染进程崩溃的回调必须存在，否则白屏时不会切恢复页'
     assert 'onBootFailure?("renderer")' in controller
+
+    # 真实 WebKit 在本机不可用；在源码合同固定计时、探测与原生恢复之间的接线。
+    def panel_method(name):
+        return controller.split(f'private func {name}(', 1)[1].split('\n    }', 1)[0]
+
+    assert 'bootWatchBudget: TimeInterval = 40' in controller
+    assert prepare.index('resumeBootWatch()') < prepare.index('bridge.prepareNavigation(to: target)'), '导航对象未创建也必须有截止时间'
+    watch = panel_method('scheduleBootWatch')
+    assert watch.index('guard !self.expireBootWatchIfNeeded()') < watch.index('self.diagnoseIfBlank(')
+    assert all(token not in watch for token in ('currentNavigation', 'web.url', 'evaluateJavaScript', 'isCurrentStartup'))
+    assert 'Self.bootWatchBudget - bootWatchAge()' in watch and 'forMode: .common' in watch
+    assert 'self.startupGeneration == ticket' in watch and 'self.bootWatchGeneration == watchTicket' in watch
+    assert 'self.pauseBootWatch()' in watch and 'bootWatchGeneration &+= 1' in panel_method('pauseBootWatch')
+    assert 'failStartup(reason: "ready_timeout")' in panel_method('expireBootWatchIfNeeded')
+    terminal = panel_method('failStartup')
+    effects = ('navigationTerminal = true', 'stopBootWatch()', 'cancelUpdateChecks()', 'bridge?.navigationFailed()',
+               'web.stopLoading()', 'BootHealth.failed(reason: reason)', 'onBootFailure?(reason)')
+    positions = [terminal.index(effect) for effect in effects]
+    assert positions == sorted(positions), '先封旧导航，再撤计时和桥，最后交给原生恢复页'
+    assert 'self.switchToRecovery(reason: reason)' in controller
+    assert 'preparePanel(PanelNavigation.home, elapsed: bootWatchAge())' in panel_method('fallbackToNetwork')
+    probe = panel_method('diagnoseIfBlank')
+    assert 'self.bootWatchGeneration == watchTicket' in probe and 'self.isCurrentStartup(ticket, navigationID: navigationID)' in probe
+    assert probe.index('guard !self.expireBootWatchIfNeeded()') < probe.index('BootHealth.clear()')
+    assert 'probeNavigationID == navigationID, settled, !bootVisible' in probe, '桥可用或骨架节点消失都不等于业务已就绪'
+    assert 'if bootWatchActive { return }' in error, '当前加载取消不能悄悄撤掉首屏截止时间'
 
     # 欢迎/恢复页：一个控制器承载两种语义，初始化与取消互斥。
     recovery = (root / 'RecoveryView.swift').read_text(encoding='utf-8')
@@ -862,7 +888,6 @@ def main():
     # 正则不写死接收者（`web.`），避免别人换个属性名就误判。
     assert re.search(r'\.observe\(\\\.estimatedProgress', controller), \
         '必须用 KVO 观察 estimatedProgress，否则卡在 loading 时没有任何日志线索'
-    assert 'beginBootWatch' in controller
     assert 'didFinish: ' in controller and 'didFailProvisionalNavigation: ' in controller
 
     # 备份与恢复：纯逻辑层必须与 UI 分离（UI 才碰 UIKit / IOSStore），

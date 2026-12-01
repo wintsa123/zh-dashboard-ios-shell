@@ -12,6 +12,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         window.rootViewController = RootRouter()
         window.makeKeyAndVisible()
         self.window = window
+        AppAutoStartCoordinator.shared.bootstrapOnLaunch()
         // 临时文件清扫：Caches/native-blob-*、tmp/dashboard-system-*、tmp/native-asset-*
         // 的唯一正常清理入口是「拿到 lease 的那一方主动释放」。复制/下载/分享途中 App 被
         // 系统杀掉（大文件时最容易被 jetsam 选中）就留下整份目录，之后再没有任何代码看到它。
@@ -33,6 +34,21 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
                 refresh: { completion in IOSBackgroundRunner.runRefresh(completion: completion) })
             // 启动时撤销旧签到/每日任务请求，只申请 refresh 与闲时 processing 单次采样。
             IOSBackgroundScheduler.shared.scheduleAll()
+        }
+        return true
+    }
+
+    func application(_ application: UIApplication, open url: URL,
+                     options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {
+        guard url.scheme?.lowercased() == "zynpgjh" else { return false }
+        let action = (url.host ?? url.path).trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+        switch action {
+        case "start", "":
+            AppAutoStartCoordinator.shared.requestStart(reason: "URL 快捷启动", bypassCooldown: true)
+        case "stop":
+            AppAutoStartCoordinator.shared.requestStop(reason: "URL 停止")
+        default:
+            return false
         }
         return true
     }
@@ -317,6 +333,7 @@ final class PanelController: UIViewController, WKNavigationDelegate, WKUIDelegat
     private var currentNavigation: WKNavigation?
     private var currentNavigationID: String?
     private var navigationTerminal = true
+    private static let bootWatchBudget: TimeInterval = 40
     private var bootWatchTimer: Timer?
     private var bootWatchTick = 0
     private var bootWatchActive = false
@@ -325,9 +342,7 @@ final class PanelController: UIViewController, WKNavigationDelegate, WKUIDelegat
     /// 暂停/恢复也换票据：后台前发出的 JS 探测不能在回来后误判超时。
     private var bootWatchGeneration = 0
     private var documentFinished = false
-    private var foregroundPanelURL: URL?
-    /// 白屏诊断页只弹一次，别在每次看门狗探测时都弹。
-    private var diagnosticsShown = false
+    private var deferredPanel: (url: URL, elapsed: TimeInterval)?
     private var progressToken: NSKeyValueObservation?
     private var updateNotificationTokens: [NSObjectProtocol] = []
     private var lastLoggedProgress = -10
@@ -361,9 +376,9 @@ final class PanelController: UIViewController, WKNavigationDelegate, WKUIDelegat
         let activeToken = NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification,
                                                                  object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
-            if let url = self.foregroundPanelURL {
-                self.foregroundPanelURL = nil
-                self.preparePanel(url)
+            if let deferred = self.deferredPanel {
+                self.deferredPanel = nil
+                self.preparePanel(deferred.url, elapsed: deferred.elapsed)
             } else { self.resumeBootWatch() }
         }
         updateNotificationTokens.append(activeToken)
@@ -434,9 +449,10 @@ final class PanelController: UIViewController, WKNavigationDelegate, WKUIDelegat
                                                    system: system, widget: widgets, utility: utility)
         let updates = IOSUpdateService(welcome: { [weak self] in self?.requestWelcome() ?? false },
             restart: { [weak self] in self?.restartAfterPanelUpdate() })
+        let carPlay = IOSCarPlayService(presenter: { [weak self] in self })
         let core = IOSBridge(webView: web, services: [IOSLocationService.shared, bluetooth, ride, history,
                              system, surfaces, line, utility, secrets, renewal, wifi, tcp, assets, blobs, cast, widgets,
-                             background, compatibility, updates])
+                             background, compatibility, updates, carPlay])
         let scope: () -> IOSRideScope? = { [weak core] in core?.nativeSessionScope() }
         background.configureScopeProvider(scope)
         let presenter: () -> UIViewController? = { [weak self] in self }
@@ -618,19 +634,12 @@ final class PanelController: UIViewController, WKNavigationDelegate, WKUIDelegat
     private func restartAfterPanelUpdate() {
         guard !returningToWelcome, isViewLoaded, view.window != nil,
               UIApplication.shared.applicationState == .active else { return }
-        localFallbackUsed = false
-        diagnosticsShown = false
         loadPanel()
     }
 
     private func loadPanel() {
         guard !returningToWelcome else { return }
-        // 显式重载（诊断页「重试」、更新后重启）视为新一轮启动：
-        // 必须复位所有一次性闸门。否则重试后仍失败时 diagnosticsShown 已经是 true，
-        // 诊断页/横幅都不会再出现，用户只能看到永久静默白屏；
-        // localFallbackUsed 残留还会让离线用户再也用不到磁盘上完好的本地快照。
-        // 看门狗由 preparePanel 自己重置（它还会续上 documentFinished 的语义）。
-        diagnosticsShown = false
+        // 显式重试或更新后重启从完整预算开始，重新允许使用本地快照。
         localFallbackUsed = false
         documentFinished = false
         BootHealth.failed(reason: "unfinished")
@@ -656,12 +665,13 @@ final class PanelController: UIViewController, WKNavigationDelegate, WKUIDelegat
         return PanelNavigation.localURL(matching: url)
     }
 
-    private func preparePanel(_ url: URL) {
+    private func preparePanel(_ url: URL, elapsed: TimeInterval = 0) {
         guard !returningToWelcome else { return }
         guard UIApplication.shared.applicationState == .active else {
-            foregroundPanelURL = url
+            deferredPanel = (url, elapsed)
             return
         }
+        deferredPanel = nil
         startupGeneration &+= 1
         let ticket = startupGeneration
         navigationTerminal = false
@@ -674,7 +684,7 @@ final class PanelController: UIViewController, WKNavigationDelegate, WKUIDelegat
         web.stopLoading()
         guard let bridge = bridge else {
             IOSDiagnostics.shared.log("preparePanel: bridge 未就绪")
-            navigationTerminal = true
+            failStartup(reason: "load_failed")
             return
         }
         // 有本地快照就把主文档改写到 zeeho-panel://，弱网/离线也能进；
@@ -687,6 +697,12 @@ final class PanelController: UIViewController, WKNavigationDelegate, WKUIDelegat
         // 全部落在阈值以下，唯一的「卡在哪」取证通道就失效了。
         lastLoggedProgress = -10
         IOSDiagnostics.shared.log("preparePanel: url=\(url.absoluteString) target=\(target.absoluteString) local=\(usingLocalSnapshot) snapshotBuild=\(IOSPanelCache.shared.snapshotBuild())")
+        // 从准备快照开始计时；即使 WebKit 尚无导航对象／URL，超时也必须能进恢复页。
+        bootWatchTick = 0
+        bootWatchForegroundElapsed = elapsed
+        bootWatchActive = true
+        resumeBootWatch()
+        guard !navigationTerminal else { return }
         bridge.prepareNavigation(to: target) { [weak self, weak bridge] result in
             guard let self = self, let bridge = bridge, self.bridge === bridge,
                   self.startupGeneration == ticket, !self.navigationTerminal,
@@ -694,7 +710,7 @@ final class PanelController: UIViewController, WKNavigationDelegate, WKUIDelegat
             switch result {
             case let .success(target):
                 guard UIApplication.shared.applicationState == .active else {
-                    self.foregroundPanelURL = url
+                    self.deferredPanel = (url, self.bootWatchAge())
                     return
                 }
                 let navigationID = PanelNavigation.navigationID(in: target)
@@ -720,7 +736,7 @@ final class PanelController: UIViewController, WKNavigationDelegate, WKUIDelegat
         localFallbackUsed = true
         usingLocalSnapshot = false
         BootHealth.failed(reason: "resources")
-        preparePanel(PanelNavigation.home)
+        preparePanel(PanelNavigation.home, elapsed: bootWatchAge())
         return true
     }
 
@@ -743,7 +759,6 @@ final class PanelController: UIViewController, WKNavigationDelegate, WKUIDelegat
         guard isCurrentNavigation(webView, navigation) else { return }
         cancelUpdateChecks()
         IOSDiagnostics.shared.log("didStartProvisionalNavigation: \(webView.url?.absoluteString ?? "nil")")
-        beginBootWatch()
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
@@ -779,25 +794,13 @@ final class PanelController: UIViewController, WKNavigationDelegate, WKUIDelegat
 
     // MARK: - 启动看门狗
 
-    /// 导航开始后每 2 秒探一次，文档完成但业务未就绪时继续，最多 40 秒前台时间。
-    /// 退后台/系统授权暂失焦时暂停，不把用户在设置里的停留算成启动超时。
-    /// didFinish 可能永不触发，所以计时不能依赖文档完成回调。
-    private func beginBootWatch() {
-        guard !returningToWelcome, !navigationTerminal, !bootWatchActive else { return }
-        stopBootWatch()
-        bootWatchTick = 0
-        bootWatchForegroundElapsed = 0
-        documentFinished = false
-        bootWatchActive = true
-        resumeBootWatch()
-    }
-
-    private func pauseBootWatch(invalidateProbes: Bool = true) {
+    // 退后台或系统授权暂失焦时暂停；换票据后丢弃失焦前未返回的 JS 探测。
+    private func pauseBootWatch() {
         if let started = bootWatchForegroundStartedAt {
             bootWatchForegroundElapsed += max(0, ProcessInfo.processInfo.systemUptime - started)
         }
         bootWatchForegroundStartedAt = nil
-        if invalidateProbes { bootWatchGeneration &+= 1 }
+        bootWatchGeneration &+= 1
         bootWatchTimer?.invalidate()
         bootWatchTimer = nil
     }
@@ -806,11 +809,6 @@ final class PanelController: UIViewController, WKNavigationDelegate, WKUIDelegat
         guard !returningToWelcome, !navigationTerminal,
               UIApplication.shared.applicationState == .active else { return }
         guard bootWatchActive, bootWatchForegroundStartedAt == nil else { return }
-        // 预算耗尽后不再轮询；若末次探测被退后台丢弃，恢复前台时补发最终探测。
-        if bootWatchAge() >= 40 {
-            diagnoseIfBlank(tag: "bootWatch#final")
-            return
-        }
         bootWatchForegroundStartedAt = ProcessInfo.processInfo.systemUptime
         bootWatchGeneration &+= 1
         scheduleBootWatch()
@@ -823,34 +821,50 @@ final class PanelController: UIViewController, WKNavigationDelegate, WKUIDelegat
 
     private func scheduleBootWatch() {
         guard bootWatchActive, !returningToWelcome, !navigationTerminal,
-              bootWatchTimer == nil, bootWatchForegroundStartedAt != nil, bootWatchAge() < 40,
-              UIApplication.shared.applicationState == .active,
-              let navigationID = currentNavigationID else { return }
+              bootWatchTimer == nil, bootWatchForegroundStartedAt != nil,
+              UIApplication.shared.applicationState == .active else { return }
+        guard !expireBootWatchIfNeeded() else { return }
         let ticket = startupGeneration
         let watchTicket = bootWatchGeneration
-        bootWatchTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: false) { [weak self] _ in
-            guard let self = self, self.isCurrentStartup(ticket, navigationID: navigationID),
+        let delay = min(2, max(0, Self.bootWatchBudget - bootWatchAge()))
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            guard let self = self, self.startupGeneration == ticket,
+                  !self.returningToWelcome, !self.navigationTerminal,
                   self.bootWatchActive, self.bootWatchGeneration == watchTicket else { return }
             self.bootWatchTimer = nil
             guard UIApplication.shared.applicationState == .active else { self.pauseBootWatch(); return }
+            // 截止检查早于探测，也不读 URL 或等待 JS 回调：空白、骨架、探测报错或不回都能收尾。
+            guard !self.expireBootWatchIfNeeded() else { return }
             self.bootWatchTick += 1
+            self.scheduleBootWatch()
             self.diagnoseIfBlank(tag: "bootWatch#\(self.bootWatchTick)")
-            // JS 回调可能同步成功、回退或进终态，不能无条件续上一枚旧计时器。
-            guard self.isCurrentStartup(ticket, navigationID: navigationID),
-                  self.bootWatchActive, self.bootWatchGeneration == watchTicket else { return }
-            if self.bootWatchAge() >= 40 {
-                IOSDiagnostics.shared.log("bootWatch: 40 秒前台时间内业务尚未就绪，停止探测")
-                // 保持看门狗活跃到末次探测回执；若该回执因退后台丢弃，恢复前台会补探。
-                self.pauseBootWatch(invalidateProbes: false)
-            } else {
-                self.scheduleBootWatch()
-            }
         }
+        bootWatchTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func expireBootWatchIfNeeded() -> Bool {
+        guard bootWatchActive, bootWatchAge() >= Self.bootWatchBudget else { return false }
+        IOSDiagnostics.shared.log("bootWatch: 40 秒前台时间内业务尚未就绪，进入恢复页")
+        failStartup(reason: "ready_timeout")
+        return true
     }
 
     private func stopBootWatch() {
         pauseBootWatch()
         bootWatchActive = false
+    }
+
+    private func failStartup(reason: String) {
+        guard !returningToWelcome, !navigationTerminal else { return }
+        navigationTerminal = true
+        stopBootWatch()
+        deferredPanel = nil
+        cancelUpdateChecks()
+        bridge?.navigationFailed()
+        web.stopLoading()
+        BootHealth.failed(reason: reason)
+        onBootFailure?(reason)
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
@@ -865,8 +879,10 @@ final class PanelController: UIViewController, WKNavigationDelegate, WKUIDelegat
 
     private func showError(_ error: Error) {
         guard !returningToWelcome, !navigationTerminal else { return }
-        // 当前导航取消只收尾，不写失败或耗掉本地回退；旧导航已由身份闸门挡住。
+        // 取消本身不是失败。尚在启动时继续看门狗，避免当前文档取消后永远停在白屏。
+        // 旧导航已由身份闸门挡住，不会碰到新一轮计时器。
         if (error as NSError).code == NSURLErrorCancelled {
+            if bootWatchActive { return }
             navigationTerminal = true
             stopBootWatch()
             cancelUpdateChecks()
@@ -885,7 +901,7 @@ final class PanelController: UIViewController, WKNavigationDelegate, WKUIDelegat
     /// 检查页面是否真的画出了东西；空的话把细节写进日志。
     /// 只读探测，不改页面状态。`tag` 用来区分触发时机（didFinish / bootWatch#N）。
     private func diagnoseIfBlank(tag: String = "didFinish") {
-        guard !returningToWelcome, !navigationTerminal,
+        guard bootWatchActive, !returningToWelcome, !navigationTerminal,
               UIApplication.shared.applicationState == .active,
               let navigation = currentNavigation, let navigationID = currentNavigationID,
               let url = web.url, PanelNavigation.navigationID(in: url) == navigationID,
@@ -932,11 +948,12 @@ final class PanelController: UIViewController, WKNavigationDelegate, WKUIDelegat
         })()
         """
         web.evaluateJavaScript(probe) { [weak self] value, error in
-            guard let self = self, self.isCurrentStartup(ticket, navigationID: navigationID),
+            guard let self = self, self.bootWatchActive, self.isCurrentStartup(ticket, navigationID: navigationID),
                   self.currentNavigation === navigation, self.bootWatchGeneration == watchTicket,
                   UIApplication.shared.applicationState == .active,
                   let currentURL = self.web.url,
                   PanelNavigation.navigationID(in: currentURL) == navigationID else { return }
+            guard !self.expireBootWatchIfNeeded() else { return }
             if let error = error {
                 IOSDiagnostics.shared.log("[\(tag)] probe FAILED: \(error)")
                 return
@@ -946,7 +963,9 @@ final class PanelController: UIViewController, WKNavigationDelegate, WKUIDelegat
             // 探测到致命错误时，把它也贴到原生侧，方便用户截图反馈。
             guard let text = value as? String,
                   let data = text.data(using: .utf8),
-                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let readyState = object["readyState"] as? String,
+                  let childCount = object["childCount"] as? Int else { return }
             let fatal = object["fatal"] as? Bool ?? false
             let available = object["iosbrAvailable"] as? Bool ?? false
             let preview = object["preview"] as? Bool ?? false
@@ -956,29 +975,13 @@ final class PanelController: UIViewController, WKNavigationDelegate, WKUIDelegat
             let probeNavigationID = object["navigationID"] as? String ?? ""
             guard probeNavigationID.isEmpty || probeNavigationID == navigationID else { return }
             if self.documentFinished, available, !preview, !fatal,
-               probeNavigationID == navigationID, settled || !bootVisible {
+               probeNavigationID == navigationID, settled, !bootVisible {
                 BootHealth.clear()
                 self.stopBootWatch()
                 return
             }
-            // 真实壳不能把桥失败说成正常演示；期限只算本次探测发出前的前台时间。
-            if watchAge >= 36, !available || preview, !self.diagnosticsShown {
-                self.diagnosticsShown = true
-                self.navigationTerminal = true
-                BootHealth.failed(reason: "ready_timeout")
-                self.stopBootWatch()
-                self.cancelUpdateChecks()
-                self.bridge?.navigationFailed()
-                IOSDiagnostics.shared.log("[\(tag)] iOS 原生服务未就绪，打开诊断日志")
-                self.presentDiagnostics()
-                return
-            }
-            if fatal, let detail = object["fatalText"] as? String, !detail.isEmpty {
-                self.navigationTerminal = true
-                self.stopBootWatch()
-                self.cancelUpdateChecks()
-                self.bridge?.navigationFailed()
-                self.showDiagnosticBanner(detail)
+            if fatal {
+                self.failStartup(reason: "load_failed")
                 return
             }
             // 本地快照加载完但 body 是空的：多半是自定义 scheme 下某些能力不可用
@@ -988,8 +991,6 @@ final class PanelController: UIViewController, WKNavigationDelegate, WKUIDelegat
             // 判据必须带上 readyState：单文件产物 3.5MB，<body> 在文件很靠后的位置，
             // 看门狗 2 秒第一次探测时 body 可能还没解析出来，childCount 自然为 0。
             // 只看 childCount 会把「还在下载」误判成白屏，白白把用户切到更慢的线上。
-            let readyState = object["readyState"] as? String ?? ""
-            let childCount = object["childCount"] as? Int ?? 0
             // 文档还在 loading 时只按前台累计 10 秒判定；后台停留不占这个预算。
             let blank = childCount == 0 && (readyState == "complete" || watchAge >= 10)
             if blank, self.usingLocalSnapshot {
@@ -999,57 +1000,22 @@ final class PanelController: UIViewController, WKNavigationDelegate, WKUIDelegat
             }
             // readyState=loading 表示线上主文档仍可能在下载/解析；不要用 10 秒启动预算
             // 把慢网连接关掉。只有浏览器确认解析完成的空白才是可终止的真白屏。
-            if blank, readyState == "complete", !self.diagnosticsShown {
-                self.diagnosticsShown = true
-                self.navigationTerminal = true
-                self.stopBootWatch()
-                self.cancelUpdateChecks()
-                self.bridge?.navigationFailed()
-                IOSDiagnostics.shared.log("[\(tag)] body 为空且已走线上（readyState=\(readyState)）——真白屏，弹出诊断")
-                self.presentDiagnostics()
+            if blank, readyState == "complete" {
+                IOSDiagnostics.shared.log("[\(tag)] body 为空且已走线上（readyState=\(readyState)），进入恢复页")
+                self.failStartup(reason: "load_failed")
                 return
             }
             // 桥没就绪但页面有内容：说明本地 scheme 下 messageHandlers 不可用
             // （WKWebView 对自定义 scheme 的限制），网页会退回「UI 测试预览」。
             // 这种情况必须切回线上 https——只有 https 页面才能拿到原生桥。
             let candidate = object["iosbrCandidate"] as? Bool ?? false
-            if !candidate, self.usingLocalSnapshot, childCount > 0 {
+            if !candidate, self.usingLocalSnapshot, childCount > 0,
+               preview || (self.documentFinished && watchAge >= 10) {
                 IOSDiagnostics.shared.log("[\(tag)] 本地快照下桥不可用，回退线上 https")
                 self.fallbackToNetwork()
             }
         }
     }
-
-    /// 白屏兜底：把诊断日志做成可滚动文本 + 分享按钮，用户能直接发出去。
-    private func presentDiagnostics() {
-        guard presentedViewController == nil else { return }
-        let controller = DiagnosticsViewController()
-        // 「重试」必须真的重载面板：以前诊断页里那个按钮只 dismiss，
-        // 用户点完还是白屏，等于没有出口。
-        let ticket = startupGeneration
-        controller.onRetry = { [weak self] in
-            guard let self = self, !self.returningToWelcome, self.startupGeneration == ticket else { return }
-            self.loadPanel()
-        }
-        controller.modalPresentationStyle = .pageSheet
-        present(controller, animated: true)
-    }
-
-    /// 把网页报告的致命错误显示成原生浮层，用户能直接截图。
-    private func showDiagnosticBanner(_ detail: String) {
-        guard presentedViewController == nil else { return }
-        let alert = UIAlertController(title: "面板加载异常",
-                                      message: String(detail.prefix(1200)),
-                                      preferredStyle: .alert)
-        let ticket = startupGeneration
-        alert.addAction(UIAlertAction(title: "重试", style: .default) { [weak self] _ in
-            guard let self = self, !self.returningToWelcome, self.startupGeneration == ticket else { return }
-            self.loadPanel()
-        })
-        alert.addAction(UIAlertAction(title: "好", style: .cancel))
-        present(alert, animated: true)
-    }
-
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {

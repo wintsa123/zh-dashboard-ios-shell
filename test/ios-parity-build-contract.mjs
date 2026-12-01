@@ -1,7 +1,7 @@
 // 只验构建契约与拒绝路径；不伪造 IPA/Mach-O，也不冒充 Apple 编译通过。
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -38,12 +38,46 @@ assert.ok(input.sharedSwiftSources.includes('ios-shell/Shared/WidgetVehicleClien
 assert.ok(input.sharedSwiftSources.includes('ios-shell/Shared/WidgetDataSource.swift'),
   '小组件取数策略必须在 Shared 清单里');
 const records = set(input.files.map(r => r.path));
+assert.equal(input.minimumIOS, '16.0', 'CarPlay source uses the reference package iOS 16 deployment floor');
+for (const name of [
+  'ios-shell/CarPlay/Integration.swift',
+  'ios-shell/CarPlay/App/ReceiverViewController.swift',
+  'ios-shell/CarPlay/App/NativeReceiver.swift',
+  'ios-shell/CarPlay/App/CarPlayMediaSession.swift',
+  'ios-shell/CarPlay/App/ZeehoConnection.swift',
+  'ios-shell/CarPlay/Sources/TDSCarKitCore/IAP2.swift',
+  'ios-shell/CarPlay/Sources/TDSCarKitCore/PairSetup.swift',
+  'ios-shell/CarPlay/Sources/TDSCarKitCore/RTSP.swift',
+  'ios-shell/CarPlay/App/DirectAccessoryTransport.m',
+  'ios-shell/CarPlay/Sources/CTDSCarKitCrypto/TDSCarKitCrypto.c',
+  'ios-shell/CarPlay/LICENSE',
+]) assert.ok(records.has(name), `${name} must be part of the iOS build snapshot`);
+assert.ok(!input.hostModuleImports.includes('CTDSCarKitCrypto'),
+  'the C crypto bridge comes from the host bridging header, not a separate Swift package module');
+const settingModelPath = path.join(repo, 'public/js/settings-model.js');
+if (existsSync(settingModelPath)) {
+  const settingModel = readFileSync(settingModelPath, 'utf8');
+  const settingRenderer = readFileSync(path.join(repo, 'public/js/app/settings.js'), 'utf8');
+  const appActions = readFileSync(path.join(repo, 'public/js/app.js'), 'utf8');
+  assert.match(settingModel, /code: 'local_carplay'.*render: 'carplay'/s);
+  assert.match(settingRenderer, /PLATFORM\?\.has\?\.\('ios', 'carplay\.open'\)/);
+  assert.match(settingRenderer, /enabled \? ' data-act="carplay"' : ''/);
+  assert.match(settingRenderer, /enabled \? '' : ' unavailable'/);
+  assert.match(appActions, /case 'carplay':[\s\S]*IOSBR\.call\('carplay\.open'\)/);
+}
+const appDelegate = readFileSync(path.join(shell, 'Dashboard.swift'), 'utf8');
+assert.match(appDelegate, /AppAutoStartCoordinator\.shared\.bootstrapOnLaunch\(\)/);
+assert.match(appDelegate, /url\.scheme\?\.lowercased\(\) == "zynpgjh"/);
+const build = readFileSync(path.join(shell, 'build.sh'), 'utf8');
+assert.ok(build.includes('-import-objc-header "$script_dir/CarPlay/Bridging-Header.h"'));
+assert.ok(build.includes('TDSCarKitCrypto.o') && build.includes('DirectAccessoryTransport.o'));
+assert.match(readFileSync(path.join(shell, 'CarPlay/Integration.swift'), 'utf8'),
+  /stopDashboardSession\(\)[\s\S]*navigationController\.dismiss/);
 for (const name of ['Broadcast/Info.plist', 'Entitlements/Broadcast.entitlements', 'CastProtocol.swift', 'CastEncoder.swift']) {
   assert.ok(records.has('ios-shell/' + name), name);
 }
 assert.ok(![...records].some(n => n.endsWith('Widgets/WidgetVehicleIntent.swift')), 'AppIntents 意图文件应已移除');
 assert.ok(![...records].some(n => /Inductive(?:Cloud|Session)\.swift$/.test(n)));
-const build = readFileSync(path.join(shell, 'build.sh'), 'utf8');
 const widgetLink = build.slice(build.indexOf('widget_args=')).split('broadcast_args=')[0];
 assert.ok(widgetLink.includes('-Xlinker -e -Xlinker _NSExtensionMain'),
   'WidgetKit must initialize the system extension before invoking Swift @main through __swift5_entry');

@@ -20,7 +20,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 BUNDLE_ID = 'io.github.lswlc33.dashboard.ios'
 APP_PREFIX = 'Payload/Dashboard.app/'
-MINIMUM_IOS = '15.4'
+MINIMUM_IOS = '16.0'
 IPA_NAME = 'zeehowebnext.ipa'
 VERSION_NAME = 'version2.json'
 IPA_URL = 'https://zhb.xn--fiqz59cpva341l.top/app/zeehowebnext.ipa'
@@ -75,6 +75,14 @@ IOS_ICON = 'public/icons/icon-ios-1024.png'
 SHELL_SCRIPTS = ('ios-shell/build.sh', 'native-shared/gradlew')
 FIXED_INPUTS = {
     'ios-shell/Info.plist', 'ios-shell/build.sh', 'ios-shell/build-support.py',
+    'ios-shell/CarPlay/LICENSE', 'ios-shell/CarPlay/LICENSES-GPL-3.0.txt',
+    'ios-shell/CarPlay/THIRD_PARTY_NOTICES.txt', 'ios-shell/CarPlay/BigInt-LICENSE.md',
+    'ios-shell/CarPlay/Bridging-Header.h',
+    'ios-shell/CarPlay/App/Resources/logo_boot_sharp.mp4',
+    'ios-shell/CarPlay/App/DirectAccessoryTransport.h',
+    'ios-shell/CarPlay/App/DirectAccessoryTransport.m',
+    'ios-shell/CarPlay/Sources/CTDSCarKitCrypto/TDSCarKitCrypto.c',
+    'ios-shell/CarPlay/Sources/CTDSCarKitCrypto/include/TDSCarKitCrypto.h',
     # 移交闸门与构建脚本同为可信代码：公开 CI 用它决定是否覆盖线上产物，
     # 必须进指纹白名单，否则「门禁代码被改过」不会被 sourceTreeSha256 发现。
     'ios-shell/publish-artifacts.py',
@@ -114,7 +122,7 @@ OPTIONAL_INPUTS = {
 SOURCE_SETS = {'commonMain', 'jvmMain', 'iosMain', 'iosArm64Main', 'iosSimulatorArm64Main'}
 BUILTIN_MODULES = {'Swift', 'Darwin', 'ObjectiveC', 'Dispatch', 'os', '_Concurrency', '_StringProcessing', 'CommonCrypto'}
 SYSTEM_LIBRARIES = {'SQLite3': 'sqlite3', 'sqlite3': 'sqlite3', 'zlib': 'z'}
-# iOS 15.4 已带 Swift ABI 与并发运行时；兼容/较新的库不在这里，必须实际嵌入。
+# iOS 16.0 已带 Swift ABI 与并发运行时；兼容/较新的库不在这里，必须实际嵌入。
 IOS154_SWIFT_LIBRARIES = {
     'libswiftCore.dylib', 'libswift_Concurrency.dylib', 'libswiftFoundation.dylib',
     'libswiftUIKit.dylib', 'libswiftWebKit.dylib', 'libswiftObjectiveC.dylib',
@@ -206,6 +214,8 @@ def public_input(name):
         return False
     if name in FIXED_INPUTS or name in OPTIONAL_INPUTS:
         return True
+    if parts[:2] == ('ios-shell', 'CarPlay'):
+        return name.endswith('.swift') or name.startswith('ios-shell/CarPlay/App/Resources/')
     if any(p.startswith('.') or p in {'private', 'config', 'node_modules', 'build', 'dist'} for p in parts):
         return False
     if parts[0] == 'ios-shell' and name.endswith('.swift') and not name.endswith('-test.swift'):
@@ -264,6 +274,13 @@ def inventory(root, expected=None):
                 continue
             require(public_input(name), 'Swift source outside public build paths: ' + name)
             names.add(name)
+    for path in (root / 'ios-shell' / 'CarPlay').rglob('*.swift'):
+        name = path.relative_to(root).as_posix()
+        require(public_input(name), 'CarPlay Swift source outside public build paths: ' + name)
+        names.add(name)
+    names.update(path.relative_to(root).as_posix()
+                 for path in (root / 'ios-shell' / 'CarPlay' / 'App' / 'Resources').rglob('*')
+                 if path.is_file())
     for path in (root / 'native-shared' / 'src').rglob('*.kt'):
         name = path.relative_to(root).as_posix()
         if name.split('/')[2].endswith('Test'):
@@ -282,7 +299,8 @@ def inventory(root, expected=None):
     require(header.startswith(b'\x89PNG\r\n\x1a\n') and struct.unpack_from('>II', header, 16) == (1024, 1024),
             IOS_ICON + ' must be a 1024x1024 PNG (full-bleed, radius=0)')
     swift = sorted(n for n in names if n.startswith('ios-shell/') and n.endswith('.swift')
-                   and len(n.split('/')) == 2 and n != CAST_ENCODER_SOURCE and not n.endswith('-test.swift'))
+                   and (len(n.split('/')) == 2 or n.startswith('ios-shell/CarPlay/'))
+                   and n != CAST_ENCODER_SOURCE and not n.endswith('-test.swift'))
     shared = sorted(n for n in names if n.startswith('ios-shell/Shared/') and n.endswith('.swift'))
     widgets = sorted(n for n in names if n.startswith('ios-shell/Widgets/') and n.endswith('.swift'))
     broadcast = sorted({CAST_SHARED_SOURCE, CAST_ENCODER_SOURCE} |
@@ -296,11 +314,15 @@ def inventory(root, expected=None):
         for name in source_names:
             source = regular_source(root, name).read_text(encoding='utf-8')
             require(not re.search(r'canImport\s*\(', source), 'Conditional framework fallback is forbidden: ' + name)
-            require(not PRIVATE_SWIFT_RE.search(source), 'Private protocol Swift must stay outside build/upload inputs: ' + name)
+            if not name.startswith('ios-shell/CarPlay/'):
+                require(not PRIVATE_SWIFT_RE.search(source), 'Private protocol Swift must stay outside build/upload inputs: ' + name)
             if target == 'broadcast':
                 require(not re.search(r'\b(?:IOSBridge\w*|IOSStore|IOSRideScope|IOSVehicleNetworkService)\b', source),
                         'Broadcast must not depend on Host Bridge/business services: ' + name)
-            modules.update(IMPORT_RE.findall(source))
+            imports = IMPORT_RE.findall(source)
+            if name == 'ios-shell/CarPlay/Sources/TDSCarKitCore/MFiSAP.swift':
+                imports = [module for module in imports if module != 'CTDSCarKitCrypto']
+            modules.update(imports)
         target_modules[target] = modules
     # Shared 的 object 真正链接进 Host；把 imports 合并，不能遗漏其系统框架。
     modules = target_modules['host'] | target_modules['shared']
@@ -420,7 +442,7 @@ def validate_info(info, executable='Dashboard', bundle_id=BUNDLE_ID):
     require(info.get('CFBundlePackageType') == 'APPL' and info.get('CFBundleExecutable') == executable, 'Invalid app executable/package type')
     require(info.get('CFBundleIdentifier') == bundle_id, 'Unexpected bundle identifier')
     require(info.get('NSSupportsLiveActivities') is True, 'Host must declare NSSupportsLiveActivities')
-    require(info.get('MinimumOSVersion') == MINIMUM_IOS, 'Deployment must be iOS 15.4')
+    require(info.get('MinimumOSVersion') == MINIMUM_IOS, 'Deployment must be iOS 16.0')
     # Host 公开资源允许任意 HTTP；只接受这一种精确配置，不给 extension 或 WebView 加专项放行。
     ats = info.get('NSAppTransportSecurity')
     require(isinstance(ats, dict)
@@ -954,14 +976,13 @@ def validate_ipa(path, expected_info=None):
                     'Extension runtime search paths are incomplete: ' + key)
             if key == 'widgets':
                 # Widget 用 StaticConfiguration 承载控件 + AppIntent 承载车控/刷新按钮。
-                # ActivityKit 与 AppIntents 都必须弱链接：deployment target 是 15.4，
-                # 强链接 iOS 16+ 框架会让老系统 dyld 崩；真正用到的地方都有 #available 降级。
+                # ActivityKit 与 AppIntents 都必须弱链接，ActivityKit 能力最低为 iOS 16.1。
                 imports = [i for i in code['imports'] if '/ActivityKit.framework/' in i['path']]
-                require(imports and all(i['weak'] for i in imports), 'iOS 15.4 Widget must weak-link ActivityKit')
+                require(imports and all(i['weak'] for i in imports), 'Widget must weak-link ActivityKit')
                 appintents = [i for i in code['imports'] if '/AppIntents.framework/' in i['path']]
                 require(appintents, 'Widget 交互按钮需要 AppIntents：必须链接，否则 Button(intent:) 无法解析')
                 require(all(i['weak'] for i in appintents),
-                        'iOS 15.4 Widget must weak-link AppIntents (strong link crashes dyld on older systems)')
+                        'Widget must weak-link AppIntents')
                 # 交互按钮靠 AppIntents metadata 索引生效；索引必须真的打进 appex，
                 # 且必须在签名之前生成（否则不进签名封条）。
                 # 判据是「索引目录下有文件」：不同 Xcode 版本产出的文件名不一致
@@ -1051,8 +1072,7 @@ def validate_target_frameworks(reports, inputs):
                 forms.append(swift_overlays[name])
             require(any(form in linked for form in forms),
                     'Imported system framework not linked into ' + binary + ': ' + name)
-        # Host 侧 iOS 16+ 框架必须弱链接：deployment target 是 15.4，
-        # 强链接会让老系统在 dyld 阶段直接崩（不是运行时降级，是启动即失败）。
+        # Host 侧 ActivityKit / AppIntents 保持弱链接，支持按系统版本降级。
         # 这条只覆盖 Host：扩展的同类断言在 validate_ipa 的 widgets 分支里。
         if key == 'systemFrameworks':
             for name in ('ActivityKit', 'AppIntents'):

@@ -187,17 +187,24 @@ while IFS= read -r path; do swift_sources+=("$repo_dir/$path"); done < "$build_d
 while IFS= read -r path; do shared_sources+=("$repo_dir/$path"); done < "$build_dir/shared-sources.txt"
 while IFS= read -r path; do widget_sources+=("$repo_dir/$path"); done < "$build_dir/widget-sources.txt"
 while IFS= read -r path; do broadcast_sources+=("$repo_dir/$path"); done < "$build_dir/broadcast-sources.txt"
+carplay_crypto_object="$build_dir/TDSCarKitCrypto.o"
+carplay_transport_object="$build_dir/DirectAccessoryTransport.o"
+xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -isysroot "$sdk_path" \
+    -I "$script_dir/CarPlay/Sources/CTDSCarKitCrypto/include" \
+    -c "$script_dir/CarPlay/Sources/CTDSCarKitCrypto/TDSCarKitCrypto.c" -o "$carplay_crypto_object"
+xcrun --sdk iphoneos clang -fobjc-arc -target arm64-apple-ios16.0 -isysroot "$sdk_path" \
+    -I "$script_dir/CarPlay/App" -c "$script_dir/CarPlay/App/DirectAccessoryTransport.m" -o "$carplay_transport_object"
 # 根业务源只入 host；Shared 独立 module/static object，两端链接、不嵌入假 framework。
 activity_args=(-Xlinker -weak_framework -Xlinker ActivityKit)
 xcrun --sdk iphoneos swiftc -O -swift-version 5 -parse-as-library -whole-module-optimization -application-extension \
-    -target arm64-apple-ios15.4 -sdk "$sdk_path" -module-name ZeehoSystemShared \
+    -target arm64-apple-ios16.0 -sdk "$sdk_path" -module-name ZeehoSystemShared \
     -emit-module -emit-module-path "$build_dir/ZeehoSystemShared.swiftmodule" -emit-object \
     "${shared_sources[@]}" -o "$build_dir/ZeehoSystemShared.o"
 link_args=(-I "$build_dir" "$build_dir/ZeehoSystemShared.o" "${activity_args[@]}" -F "$(dirname -- "$shared_framework")" -framework ZeehoShared -lc++ -Xlinker -ObjC -Xlinker -rpath -Xlinker '@executable_path/Frameworks' -Xlinker -rpath -Xlinker /usr/lib/swift)
 while IFS= read -r module; do
     [[ -d "$sdk_path/System/Library/Frameworks/$module.framework" ]] || { printf 'BLOCKED: imported SDK framework missing: %s\n' "$module" >&2; exit 2; }
     # ActivityKit 与 AppIntents 都走弱链接（见下方 weak 参数），不能在这里强链接：
-    # deployment target 是 15.4，强链接 iOS 16+ 框架会让老系统在 dyld 阶段直接崩。
+    # ActivityKit 最低要求 iOS 16.1，16.0 设备会在 dyld 阶段无法加载强链接版本。
     [[ "$module" == ActivityKit || "$module" == AppIntents ]] || link_args+=(-framework "$module")
 done < "$build_dir/frameworks.txt"
 while IFS= read -r library; do link_args+=("-l$library"); done < "$build_dir/libraries.txt"
@@ -218,9 +225,7 @@ cat > "$const_protocols" <<'ZEEHO_PROTOCOLS'
 ["AppIntent","EntityQuery","AppEntity","EntityStringQuery","TransientEntity","AppEnum","AppShortcutProviding","AppShortcutsProvider","AnyResolverProviding","AppIntentsPackage","DynamicOptionsProvider","OpenIntent","_IntentValueRepresentable","_AssistantIntentsProvider","_GenerativeFunctionExtractable","IntentValueQuery","Resolver"]
 ZEEHO_PROTOCOLS
 
-# 主 App 的 AppIntents 必须弱链接：deployment target 是 15.4，强链接 iOS 16+ 框架
-# 会让老系统在 dyld 阶段就崩。真正用到的地方（BackgroundIntents.swift）都有
-# @available(iOS 17.0, *) 分支，弱链接下老系统只是拿不到这些 intent。
+# 主 App 的 AppIntents 保持弱链接，intent 类型自身用 iOS 16+ 可用性标注。
 link_args+=(-Xlinker -weak_framework -Xlinker AppIntents)
 # 主 App 也声明 AppIntent（BackgroundIntents.swift 的签到/采样 intent + AppShortcutsProvider）。
 # 快捷指令的「个人自动化 → 特定时间」是 iOS 上唯一有系统保证的定时入口，
@@ -233,10 +238,12 @@ host_const_list="$build_dir/host-const-values.txt"
 # widget 侧本来就是 -wmo，这里与它对齐；host 的源码集合不变，-wmo 只影响代码生成
 # 的组织方式，不改变链接结果。
 xcrun --sdk iphoneos swiftc -O -wmo -swift-version 5 -parse-as-library \
-    -target arm64-apple-ios15.4 -sdk "$sdk_path" -module-name Dashboard \
+    -target arm64-apple-ios16.0 -sdk "$sdk_path" -module-name Dashboard \
+    -import-objc-header "$script_dir/CarPlay/Bridging-Header.h" \
     -emit-const-values -emit-const-values-path "$host_const_values" \
     -Xfrontend -const-gather-protocols-file -Xfrontend "$const_protocols" \
-    "${link_args[@]}" "${swift_sources[@]}" -o "$app_dir/Dashboard"
+    "${link_args[@]}" "$carplay_crypto_object" "$carplay_transport_object" \
+    "${swift_sources[@]}" -o "$app_dir/Dashboard"
 printf '%s\n' "$host_const_values" > "$host_const_list"
 python3 -I - "$host_const_values" <<'ZEEHO_CHECKHOSTCV'
 import json, sys
@@ -265,14 +272,14 @@ done < "$build_dir/widget-frameworks.txt"
 #   2) 链接后用 appintentsmetadataprocessor 对 appex 与 app 各生成一份（见下方 metadata 段）
 #   3) 生成后再签名（保证索引进签名封条）
 # AppIntents 是按钮点击的执行入口，必须真实链接、不能当可选弱依赖。
-# 弱链接：deployment target 仍是 15.4，强链接 iOS 16+ 框架会让老系统 dyld 崩。
+# 弱链接：ActivityKit 的完整能力从 iOS 16.1 起提供。
 # 与 ActivityKit 同样处理；真正用到 AppIntents 的地方都做了 #available 分支。
 widget_args+=(-Xlinker -weak_framework -Xlinker AppIntents)
 widget_const_values="$build_dir/DashboardWidgets.swiftconstvalues"
 # -wmo 保证整模块只产出一个 const-values 文件（非 wmo 下每个 primary 各要一个路径）。
 # 协议清单在上方 host 段之前就写好了（const_protocols），这里是同一份。
 xcrun --sdk iphoneos swiftc -O -wmo -swift-version 5 -parse-as-library -application-extension \
-    -target arm64-apple-ios15.4 -sdk "$sdk_path" -module-name DashboardWidgets \
+    -target arm64-apple-ios16.0 -sdk "$sdk_path" -module-name DashboardWidgets \
     -emit-const-values -emit-const-values-path "$widget_const_values" \
     -Xfrontend -const-gather-protocols-file -Xfrontend "$const_protocols" \
     "${widget_args[@]}" "${widget_sources[@]}" -o "$widget_dir/DashboardWidgets"
@@ -304,7 +311,7 @@ while IFS= read -r module; do
 done < "$build_dir/broadcast-frameworks.txt"
 while IFS= read -r library; do broadcast_args+=("-l$library"); done < "$build_dir/broadcast-libraries.txt"
 xcrun --sdk iphoneos swiftc -O -swift-version 5 -parse-as-library -application-extension \
-    -target arm64-apple-ios15.4 -sdk "$sdk_path" -module-name ZeehoCastBroadcast \
+    -target arm64-apple-ios16.0 -sdk "$sdk_path" -module-name ZeehoCastBroadcast \
     "${broadcast_args[@]}" "${broadcast_sources[@]}" -o "$broadcast_dir/ZeehoCastBroadcast"
 
 plist_args=(--source "$script_dir/Info.plist" --destination "$app_dir/Info.plist")
@@ -317,6 +324,7 @@ python3 -I "$support" prepare-extension --target broadcast --source "$script_dir
 # Widget 只用 StaticConfiguration，不再有 AppIntents 配置需要提取 metadata。
 xcrun nm -g "$broadcast_dir/ZeehoCastBroadcast" | grep 'SampleHandler'
 cp "$script_dir/bridge-bootstrap.js" "$app_dir/bridge-bootstrap.js"
+cp "$script_dir/CarPlay/App/Resources/logo_boot_sharp.mp4" "$app_dir/logo_boot_sharp.mp4"
 # 桌面显示名本地化：Info.plist 的 CFBundleDisplayName 基础值必须是纯 ASCII
 # （AltStore/SideStore 用它向 Apple 门户注册 App-ID，中文会被拒成 3009），
 # 中文名由 zh-Hans.lproj/InfoPlist.strings 提供，SpringBoard 按键本地化取到。
@@ -342,7 +350,7 @@ fi
 # 不按估计大小省略运行时。失败即阻塞，额外库按实际目标切薄 arm64 再签名。
 #
 # --filter-for-swift-os 在部分 Xcode（实测 16.4）的 swift-stdlib-tool 里不存在，传了会直接
-# "Unknown argument" 退出。deployment target 15.4 高于 Swift ABI 稳定线（iOS 12.2），
+# "Unknown argument" 退出。deployment target 16.0 高于 Swift ABI 稳定线（iOS 12.2），
 # 设备自带 Swift 运行时，通常没有库要拷；所以这里做参数探测：支持就带上，不支持就跳过，
 # 剩下的兼容性 dylib 仍由下面的扫描 + 签名循环兜住。
 #
@@ -361,7 +369,7 @@ stdlib_args=(--copy --platform iphoneos
 # AppIntents 的扩展时会自己 trap（SIGABRT，进程 134 退出、日志里不给原因）。
 # 必须放进子 shell：`set -e` 下直接跑会在子进程被杀时连 `if !` 都来不及判断，
 # 整个 build.sh 直接 134 退出（本仓库真实 CI 踩过）。
-# deployment target 15.4 高于 Swift ABI 稳定线（iOS 12.2），设备自带 Swift 运行时，
+# deployment target 16.0 高于 Swift ABI 稳定线（iOS 12.2），设备自带 Swift 运行时，
 # 这一步通常没有库要拷；真正的兼容性 dylib 仍由下面的扫描 + 签名循环兜住。
 # 不扫描 widget 的 executable：它只弱链 ActivityKit / AppIntents（都是系统框架，
 # 不需要拷贝运行时），而同样的扫描在含 weak-linked 扩展时会 trap。
@@ -369,11 +377,11 @@ stdlib_args=(--copy --platform iphoneos
 if printf '%s\n' "$stdlib_help" | grep -q -- '--filter-for-swift-os'; then
     stdlib_args+=(--filter-for-swift-os)
 else
-    printf 'note: swift-stdlib-tool 不支持 --filter-for-swift-os，跳过该过滤（deployment target 15.4 自带运行时）\n'
+    printf 'note: swift-stdlib-tool 不支持 --filter-for-swift-os，跳过该过滤（deployment target 16.0 自带运行时）\n'
 fi
 # 默认跳过：Xcode 26 的 swift-stdlib-tool 扫描含弱链接 AppIntents/ActivityKit 的
 # 扩展时会在进程内 trap。实测 SIGABRT 连 `|| status=$?` 都捕获不到、也不打印兜底
-# 警告，整条 build.sh 直接 134 退出（本仓库 CI 连续复现）。deployment target 15.4
+# 警告，整条 build.sh 直接 134 退出（本仓库 CI 连续复现）。deployment target 16.0
 # 高于 Swift ABI 稳定线（iOS 12.2），设备自带运行时，这一步通常不需要拷贝任何库。
 # 真正需要的兼容性 dylib 仍由下面的扫描 + 签名循环兜住；需要时可用
 # ZEEHO_RUN_STDLIB_TOOL=1 显式开启排查。
@@ -384,7 +392,7 @@ if [[ "${ZEEHO_RUN_STDLIB_TOOL:-0}" == "1" ]]; then
         printf 'warning: swift-stdlib-tool 失败（status=%s，扫描阶段），继续由兼容性 dylib 扫描兜底\n' "$stdlib_status" >&2
     fi
 else
-    printf 'note: 跳过 swift-stdlib-tool 扫描（14/15.4 自带 Swift 运行时；需要时设 ZEEHO_RUN_STDLIB_TOOL=1）\n'
+    printf 'note: 跳过 swift-stdlib-tool 扫描（16.0 自带 Swift 运行时；需要时设 ZEEHO_RUN_STDLIB_TOOL=1）\n'
 fi
 # codesign / lipo 在 Xcode 26 runner 上偶发 SIGABRT（子进程 134 退出、不给任何原因，
 # 同一份字节重跑就过）。set -e 下直接调用会让整条 build.sh 静默 134 退出：2026-11-25 的
@@ -454,9 +462,9 @@ if [[ -f "${widget_const_values:-}" ]]; then
         metadata_log="$build_dir/appintents-$module_name.log"
         "$metadata_tool" --toolchain-dir "$toolchain_dir" \
             --module-name "$module_name" --sdk-root "$sdk_path" \
-            --platform-family iOS --deployment-target 15.4 \
+            --platform-family iOS --deployment-target 16.0 \
             --xcode-version "$xcode_version" \
-            --target-triple arm64-apple-ios15.4 --output "$bundle" \
+            --target-triple arm64-apple-ios16.0 --output "$bundle" \
             --source-file-list "$source_list" \
             --swift-const-vals-list "$const_list" \
             --compile-time-extraction --force >"$metadata_log" 2>&1 || true
